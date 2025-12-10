@@ -6,9 +6,8 @@ use App\Models\Contact;
 use App\Models\ContactGroup;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Maatwebsite\Excel\Facades\Excel;
-use Maatwebsite\Excel\Concerns\ToCollection;
-use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class ContactController extends Controller
 {
@@ -138,48 +137,115 @@ class ContactController extends Controller
     public function import(Request $request)
     {
         $request->validate([
-            'file' => 'required|mimes:xlsx,xls,csv',
+            'file' => 'required|mimes:csv,txt|max:10240', // 10MB max
             'group_id' => 'nullable|exists:contact_groups,id',
+            'skip_header' => 'boolean',
         ]);
 
         try {
-            Excel::import(new class($request->group_id) implements ToCollection {
-                public function __construct(public ?int $groupId = null) {}
+            $file = $request->file('file');
+            $handle = fopen($file->getRealPath(), 'r');
+            
+            if (!$handle) {
+                return back()->withErrors(['error' => 'Could not read file']);
+            }
 
-                public function collection(Collection $rows)
-                {
-                    $userId = Auth::id();
-                    $contacts = [];
+            $skipHeader = $request->has('skip_header');
+            $userId = Auth::id();
+            $groupId = $request->group_id;
+            $imported = 0;
+            $skipped = 0;
+            $errors = [];
 
-                    foreach ($rows as $row) {
-                        if (empty($row[0])) continue; // Skip empty rows
+            DB::beginTransaction();
 
-                        $phone = preg_replace('/[^0-9+]/', '', $row[0] ?? '');
-                        if (empty($phone)) continue;
+            try {
+                $rowNumber = 0;
+                while (($row = fgetcsv($handle, 1000, ',')) !== false) {
+                    $rowNumber++;
 
-                        $contact = Contact::firstOrCreate(
-                            ['user_id' => $userId, 'phone_number' => $phone],
-                            [
-                                'first_name' => $row[1] ?? null,
-                                'last_name' => $row[2] ?? null,
-                                'email' => $row[3] ?? null,
-                                'company' => $row[4] ?? null,
-                            ]
-                        );
-
-                        if ($this->groupId) {
-                            $contact->groups()->syncWithoutDetaching([$this->groupId]);
-                        }
-
-                        $contacts[] = $contact;
+                    // Skip header row if requested
+                    if ($skipHeader && $rowNumber === 1) {
+                        continue;
                     }
 
-                    return $contacts;
-                }
-            }, $request->file('file'));
+                    // Skip empty rows
+                    if (empty(array_filter($row))) {
+                        continue;
+                    }
 
-            return redirect()->route('contacts.index')->with('success', 'Contacts imported successfully');
+                    // Expected format: Phone, First Name, Last Name, Email, Company (optional)
+                    $phone = $this->cleanPhoneNumber($row[0] ?? '');
+                    
+                    if (empty($phone)) {
+                        $skipped++;
+                        $errors[] = "Row {$rowNumber}: Missing phone number";
+                        continue;
+                    }
+
+                    // Check if contact already exists
+                    $existingContact = Contact::where('user_id', $userId)
+                        ->where('phone_number', $phone)
+                        ->first();
+
+                    if ($existingContact) {
+                        // Update existing contact
+                        $existingContact->update([
+                            'first_name' => $row[1] ?? $existingContact->first_name,
+                            'last_name' => $row[2] ?? $existingContact->last_name,
+                            'email' => $row[3] ?? $existingContact->email,
+                            'company' => $row[4] ?? $existingContact->company,
+                        ]);
+
+                        if ($groupId) {
+                            $existingContact->groups()->syncWithoutDetaching([$groupId]);
+                        }
+
+                        $imported++;
+                    } else {
+                        // Create new contact
+                        $contact = Contact::create([
+                            'user_id' => $userId,
+                            'phone_number' => $phone,
+                            'first_name' => $row[1] ?? null,
+                            'last_name' => $row[2] ?? null,
+                            'email' => $this->validateEmail($row[3] ?? null),
+                            'company' => $row[4] ?? null,
+                            'is_active' => true,
+                        ]);
+
+                        if ($groupId) {
+                            $contact->groups()->attach($groupId);
+                        }
+
+                        $imported++;
+                    }
+                }
+
+                fclose($handle);
+                DB::commit();
+
+                $message = "Successfully imported {$imported} contact(s)";
+                if ($skipped > 0) {
+                    $message .= ", skipped {$skipped} row(s)";
+                }
+
+                return redirect()->route('contacts.index')
+                    ->with('success', $message)
+                    ->with('import_stats', [
+                        'imported' => $imported,
+                        'skipped' => $skipped,
+                        'errors' => $errors,
+                    ]);
+
+            } catch (\Exception $e) {
+                DB::rollBack();
+                fclose($handle);
+                throw $e;
+            }
+
         } catch (\Exception $e) {
+            Log::error('Contact import failed: ' . $e->getMessage());
             return back()->withErrors(['error' => 'Import failed: ' . $e->getMessage()]);
         }
     }
@@ -194,5 +260,50 @@ class ContactController extends Controller
         Auth::user()->contacts()->whereIn('id', $request->contact_ids)->delete();
 
         return redirect()->route('contacts.index')->with('success', 'Contacts deleted successfully');
+    }
+
+    public function downloadSample()
+    {
+        $filename = 'sample_contacts_import.csv';
+        $headers = [
+            'Content-Type' => 'text/csv',
+            'Content-Disposition' => 'attachment; filename="' . $filename . '"',
+        ];
+
+        $callback = function() {
+            $file = fopen('php://output', 'w');
+            
+            // Header row
+            fputcsv($file, ['Phone Number', 'First Name', 'Last Name', 'Email', 'Company']);
+            
+            // Sample data rows
+            fputcsv($file, ['+1234567890', 'John', 'Doe', 'john@example.com', 'Acme Corp']);
+            fputcsv($file, ['+1987654321', 'Jane', 'Smith', 'jane@example.com', 'Tech Inc']);
+            fputcsv($file, ['+1555123456', 'Bob', 'Johnson', 'bob@example.com', '']);
+            
+            fclose($file);
+        };
+
+        return response()->stream($callback, 200, $headers);
+    }
+
+    protected function cleanPhoneNumber($phone): string
+    {
+        // Remove all non-numeric characters except +
+        $phone = preg_replace('/[^0-9+]/', '', $phone);
+        
+        // Remove leading zeros
+        $phone = ltrim($phone, '0');
+        
+        return $phone;
+    }
+
+    protected function validateEmail($email): ?string
+    {
+        if (empty($email)) {
+            return null;
+        }
+
+        return filter_var($email, FILTER_VALIDATE_EMAIL) ? $email : null;
     }
 }

@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Campaign extends Model
@@ -12,7 +13,6 @@ class Campaign extends Model
         'user_id',
         'name',
         'message',
-        'template_id',
         'status',
         'scheduled_at',
         'started_at',
@@ -22,6 +22,7 @@ class Campaign extends Model
         'failed_count',
         'delivered_count',
         'recipient_filters',
+        'is_active',
     ];
 
     protected $casts = [
@@ -29,6 +30,7 @@ class Campaign extends Model
         'started_at' => 'datetime',
         'completed_at' => 'datetime',
         'recipient_filters' => 'array',
+        'is_active' => 'boolean',
     ];
 
     public function user(): BelongsTo
@@ -36,9 +38,16 @@ class Campaign extends Model
         return $this->belongsTo(User::class);
     }
 
-    public function template(): BelongsTo
+    public function templates(): BelongsToMany
     {
-        return $this->belongsTo(Template::class);
+        return $this->belongsToMany(Template::class, 'campaign_template')
+            ->withTimestamps();
+    }
+
+    public function contactGroups(): BelongsToMany
+    {
+        return $this->belongsToMany(ContactGroup::class, 'campaign_contact_group')
+            ->withTimestamps();
     }
 
     public function smsMessages(): HasMany
@@ -52,5 +61,12 @@ class Campaign extends Model
             return 0;
         }
         return round(($this->delivered_count / $this->total_contacts) * 100, 2);
+    }
+
+    public function isReady(): bool
+    {
+        return $this->templates()->count() > 0 
+            && $this->contactGroups()->count() > 0
+            && $this->is_active;
     }
 }

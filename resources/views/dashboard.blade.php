@@ -71,7 +71,13 @@
                                     <a href="{{ route('campaigns.show', $campaign) }}" class="font-semibold text-blue-600 hover:underline">
                                         {{ $campaign->name }}
                                     </a>
-                                    <p class="text-sm text-gray-600 mt-1">{{ Str::limit($campaign->message, 50) }}</p>
+                                    <p class="text-sm text-gray-600 mt-1">
+                                        @if($campaign->templates->count() > 0)
+                                            {{ $campaign->templates->count() }} template(s) • {{ $campaign->contactGroups->count() }} group(s)
+                                        @else
+                                            No templates assigned
+                                        @endif
+                                    </p>
                                 </div>
                                 <span class="px-2 py-1 text-xs rounded-full 
                                     {{ $campaign->status === 'completed' ? 'bg-green-100 text-green-800' : '' }}

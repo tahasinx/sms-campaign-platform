@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\Campaign;
 use App\Models\Contact;
 use App\Models\ContactGroup;
+use App\Models\Template;
 use App\Models\SmsMessage;
 use App\Models\SmsGateway;
 use App\Jobs\SendBulkSms;
@@ -14,86 +15,38 @@ use Illuminate\Support\Facades\DB;
 
 class CampaignController extends Controller
 {
-    public function index()
+    public function index(Request $request)
     {
-        $campaigns = Auth::user()->campaigns()
-            ->with('template')
-            ->latest()
-            ->paginate(20);
+        $query = Auth::user()->campaigns()->with(['templates', 'contactGroups']);
+
+        if ($request->has('showOnlyActives')) {
+            $query->where('is_active', true);
+        } elseif ($request->has('showOnlyInactives')) {
+            $query->where('is_active', false);
+        }
+
+        $campaigns = $query->latest()->get();
 
         return view('campaigns.index', compact('campaigns'));
     }
 
     public function create()
     {
-        $templates = Auth::user()->templates()->where('is_active', true)->get();
-        $groups = Auth::user()->contactGroups()->get();
-        $gateways = Auth::user()->smsGateways()->where('is_active', true)->get();
-
-        return view('campaigns.create', compact('templates', 'groups', 'gateways'));
+        return view('campaigns.create');
     }
 
     public function store(Request $request)
     {
         $validated = $request->validate([
             'name' => 'required|string|max:255',
-            'message' => 'required|string',
-            'template_id' => 'nullable|exists:templates,id',
-            'scheduled_at' => 'nullable|date|after:now',
-            'group_ids' => 'nullable|array',
-            'group_ids.*' => 'exists:contact_groups,id',
-            'contact_ids' => 'nullable|array',
-            'contact_ids.*' => 'exists:contacts,id',
-            'gateway_id' => 'required|exists:sms_gateways,id',
+            'is_active' => 'boolean',
         ]);
-
-        $gateway = SmsGateway::findOrFail($validated['gateway_id']);
-        if ($gateway->user_id !== Auth::id()) {
-            abort(403);
-        }
-
-        // Get recipients
-        $contacts = $this->getRecipients($request);
-
-        if ($contacts->isEmpty()) {
-            return back()->withErrors(['error' => 'No contacts selected']);
-        }
 
         $campaign = Auth::user()->campaigns()->create([
             'name' => $validated['name'],
-            'message' => $validated['message'],
-            'template_id' => $validated['template_id'] ?? null,
-            'status' => $validated['scheduled_at'] ? 'scheduled' : 'draft',
-            'scheduled_at' => $validated['scheduled_at'] ?? null,
-            'total_contacts' => $contacts->count(),
-            'recipient_filters' => [
-                'group_ids' => $validated['group_ids'] ?? [],
-                'contact_ids' => $validated['contact_ids'] ?? [],
-            ],
+            'status' => 'draft',
+            'is_active' => $validated['is_active'] ?? true,
         ]);
-
-        // Create SMS messages
-        foreach ($contacts as $contact) {
-            $smsMessage = SmsMessage::create([
-                'user_id' => Auth::id(),
-                'campaign_id' => $campaign->id,
-                'contact_id' => $contact->id,
-                'gateway_id' => $gateway->id,
-                'to' => $contact->phone_number,
-                'message' => $this->processMessage($validated['message'], $contact),
-                'status' => 'pending',
-            ]);
-
-            if (!$validated['scheduled_at']) {
-                SendBulkSms::dispatch($smsMessage);
-            }
-        }
-
-        if ($validated['scheduled_at']) {
-            $campaign->update(['status' => 'scheduled']);
-        } else {
-            $campaign->update(['status' => 'running', 'started_at' => now()]);
-        }
 
         return redirect()->route('campaigns.show', $campaign)->with('success', 'Campaign created successfully');
     }
@@ -102,9 +55,26 @@ class CampaignController extends Controller
     {
         $this->authorize('view', $campaign);
         
-        $campaign->load(['template', 'smsMessages' => function($query) {
+        $campaign->load(['templates', 'contactGroups', 'smsMessages' => function($query) {
             $query->latest()->limit(100);
         }]);
+
+        $availableTemplates = Auth::user()->templates()
+            ->where('is_active', true)
+            ->whereDoesntHave('campaigns', function($q) use ($campaign) {
+                $q->where('campaigns.id', $campaign->id);
+            })
+            ->with('templateGroup')
+            ->get();
+
+        $availableGroups = Auth::user()->contactGroups()
+            ->whereDoesntHave('campaigns', function($q) use ($campaign) {
+                $q->where('campaigns.id', $campaign->id);
+            })
+            ->withCount('contacts')
+            ->get();
+
+        $gateways = Auth::user()->smsGateways()->where('is_active', true)->get();
 
         $stats = [
             'total' => $campaign->total_contacts,
@@ -114,7 +84,7 @@ class CampaignController extends Controller
             'pending' => $campaign->total_contacts - $campaign->sent_count - $campaign->failed_count,
         ];
 
-        return view('campaigns.show', compact('campaign', 'stats'));
+        return view('campaigns.show', compact('campaign', 'stats', 'availableTemplates', 'availableGroups', 'gateways'));
     }
 
     public function edit(Campaign $campaign)
@@ -126,11 +96,7 @@ class CampaignController extends Controller
                 ->withErrors(['error' => 'Cannot edit running or completed campaign']);
         }
 
-        $templates = Auth::user()->templates()->where('is_active', true)->get();
-        $groups = Auth::user()->contactGroups()->get();
-        $gateways = Auth::user()->smsGateways()->where('is_active', true)->get();
-
-        return view('campaigns.edit', compact('campaign', 'templates', 'groups', 'gateways'));
+        return view('campaigns.edit', compact('campaign'));
     }
 
     public function update(Request $request, Campaign $campaign)
@@ -143,9 +109,7 @@ class CampaignController extends Controller
 
         $validated = $request->validate([
             'name' => 'required|string|max:255',
-            'message' => 'required|string',
-            'template_id' => 'nullable|exists:templates,id',
-            'scheduled_at' => 'nullable|date|after:now',
+            'is_active' => 'boolean',
         ]);
 
         $campaign->update($validated);
@@ -166,24 +130,140 @@ class CampaignController extends Controller
         return redirect()->route('campaigns.index')->with('success', 'Campaign deleted successfully');
     }
 
+    public function addTemplate(Request $request, Campaign $campaign)
+    {
+        $this->authorize('update', $campaign);
+
+        $validated = $request->validate([
+            'template_id' => 'required|exists:templates,id',
+        ]);
+
+        $template = Template::findOrFail($validated['template_id']);
+        if ($template->user_id !== Auth::id()) {
+            abort(403);
+        }
+
+        $campaign->templates()->syncWithoutDetaching([$template->id]);
+
+        return back()->with('success', 'Template added to campaign');
+    }
+
+    public function removeTemplate(Request $request, Campaign $campaign)
+    {
+        $this->authorize('update', $campaign);
+
+        $validated = $request->validate([
+            'template_id' => 'required|exists:templates,id',
+        ]);
+
+        $campaign->templates()->detach($validated['template_id']);
+
+        return back()->with('success', 'Template removed from campaign');
+    }
+
+    public function addContactGroup(Request $request, Campaign $campaign)
+    {
+        $this->authorize('update', $campaign);
+
+        $validated = $request->validate([
+            'contact_group_id' => 'required|exists:contact_groups,id',
+        ]);
+
+        $group = ContactGroup::findOrFail($validated['contact_group_id']);
+        if ($group->user_id !== Auth::id()) {
+            abort(403);
+        }
+
+        $campaign->contactGroups()->syncWithoutDetaching([$group->id]);
+
+        return back()->with('success', 'Contact group added to campaign');
+    }
+
+    public function removeContactGroup(Request $request, Campaign $campaign)
+    {
+        $this->authorize('update', $campaign);
+
+        $validated = $request->validate([
+            'contact_group_id' => 'required|exists:contact_groups,id',
+        ]);
+
+        $campaign->contactGroups()->detach($validated['contact_group_id']);
+
+        return back()->with('success', 'Contact group removed from campaign');
+    }
+
     public function start(Campaign $campaign)
     {
         $this->authorize('update', $campaign);
+
+        if (!$campaign->isReady()) {
+            return back()->withErrors(['error' => 'Campaign is not ready. Please add templates and contact groups.']);
+        }
 
         if ($campaign->status !== 'draft' && $campaign->status !== 'scheduled') {
             return back()->withErrors(['error' => 'Campaign cannot be started']);
         }
 
-        $campaign->smsMessages()->where('status', 'pending')->chunk(100, function($messages) {
-            foreach ($messages as $message) {
-                SendBulkSms::dispatch($message);
-            }
-        });
+        $gateway = Auth::user()->smsGateways()->where('is_active', true)->where('is_default', true)->first();
+        if (!$gateway) {
+            $gateway = Auth::user()->smsGateways()->where('is_active', true)->first();
+        }
+
+        if (!$gateway) {
+            return back()->withErrors(['error' => 'No active SMS gateway configured']);
+        }
+
+        // Get all contacts from assigned groups
+        $contacts = Contact::whereHas('groups', function($q) use ($campaign) {
+            $q->whereIn('contact_groups.id', $campaign->contactGroups()->pluck('contact_groups.id'));
+        })
+        ->where('user_id', Auth::id())
+        ->where('is_active', true)
+        ->get()
+        ->unique('id');
+
+        if ($contacts->isEmpty()) {
+            return back()->withErrors(['error' => 'No contacts found in selected groups']);
+        }
 
         $campaign->update([
+            'total_contacts' => $contacts->count(),
             'status' => 'running',
             'started_at' => now(),
         ]);
+
+        // Get templates for this campaign
+        $templates = $campaign->templates()->where('is_active', true)->get();
+
+        if ($templates->isEmpty()) {
+            return back()->withErrors(['error' => 'No active templates assigned to campaign']);
+        }
+
+        // Create SMS messages for each contact using random template
+        foreach ($contacts as $contact) {
+            $template = $templates->random();
+            $message = $template->replaceVariables([
+                'first_name' => $contact->first_name,
+                'last_name' => $contact->last_name,
+                'name' => $contact->full_name,
+                'phone' => $contact->phone_number,
+                'phone_number' => $contact->phone_number,
+                'email' => $contact->email ?? '',
+                'company' => $contact->company ?? '',
+            ]);
+
+            $smsMessage = SmsMessage::create([
+                'user_id' => Auth::id(),
+                'campaign_id' => $campaign->id,
+                'contact_id' => $contact->id,
+                'gateway_id' => $gateway->id,
+                'to' => $contact->phone_number,
+                'message' => $message,
+                'status' => 'pending',
+            ]);
+
+            SendBulkSms::dispatch($smsMessage);
+        }
 
         return back()->with('success', 'Campaign started successfully');
     }
@@ -219,10 +299,21 @@ class CampaignController extends Controller
         $replacements = [
             '{name}' => $contact->full_name ?: $contact->phone_number,
             '{first_name}' => $contact->first_name ?? '',
+            '{firstname}' => $contact->first_name ?? '',
+            '@firstname' => $contact->first_name ?? '',
             '{last_name}' => $contact->last_name ?? '',
+            '{lastname}' => $contact->last_name ?? '',
+            '@lastname' => $contact->last_name ?? '',
             '{phone}' => $contact->phone_number,
+            '{phone_number}' => $contact->phone_number,
             '{email}' => $contact->email ?? '',
             '{company}' => $contact->company ?? '',
+            '{address}' => '',
+            '@address' => '',
+            '{city}' => '',
+            '@city' => '',
+            '{state}' => '',
+            '@state' => '',
         ];
 
         return str_replace(array_keys($replacements), array_values($replacements), $message);

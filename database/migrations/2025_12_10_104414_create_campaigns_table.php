@@ -13,7 +13,7 @@ return new class extends Migration
             $table->foreignId('user_id')->constrained()->onDelete('cascade');
             $table->string('name');
             $table->text('message');
-            $table->foreignId('template_id')->nullable()->constrained()->nullOnDelete();
+            // Removed single template_id - campaigns can have multiple templates via pivot table
             $table->enum('status', ['draft', 'scheduled', 'running', 'completed', 'cancelled'])->default('draft');
             $table->timestamp('scheduled_at')->nullable();
             $table->timestamp('started_at')->nullable();

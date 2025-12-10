@@ -29,7 +29,7 @@ class DashboardController extends Controller
         ];
 
         $recentCampaigns = $user->campaigns()
-            ->with('template')
+            ->with('templates')
             ->latest()
             ->limit(5)
             ->get();

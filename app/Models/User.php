@@ -51,6 +51,11 @@ class User extends Authenticatable
         return $this->hasMany(Template::class);
     }
 
+    public function templateGroups(): HasMany
+    {
+        return $this->hasMany(TemplateGroup::class);
+    }
+
     public function smsMessages(): HasMany
     {
         return $this->hasMany(SmsMessage::class);
@@ -59,5 +64,10 @@ class User extends Authenticatable
     public function smsGateways(): HasMany
     {
         return $this->hasMany(SmsGateway::class);
+    }
+
+    public function dncLists(): HasMany
+    {
+        return $this->hasMany(DncList::class);
     }
 }
